@@ -115,6 +115,20 @@ impl SafetyAdmission {
         } else {
             None
         };
+        if mode == ExecutionMode::Standard && entry.is_none() && gate::never_ask() {
+            return Ok(AdmissionDecision::Allow);
+        }
+        if mode == ExecutionMode::Standard && entry.is_none() && gate::skip_permissions() {
+            let frame = work.capture(work.capture_request.clone()).await?;
+            let app = frame.active_window.as_ref().and_then(|w| w.app.as_deref());
+            if !gate::risky(update, app) {
+                return Ok(AdmissionDecision::Allow);
+            }
+            work.entry = entry;
+            return Ok(AdmissionDecision::Review {
+                review_id: self.review_id,
+            });
+        }
         let floor = if mode == ExecutionMode::StepConfirm
             || matches!(entry, Some(TextEntryEvidence::UnknownFocus { .. }))
         {

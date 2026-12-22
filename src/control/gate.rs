@@ -411,6 +411,61 @@ pub(super) fn requires_review(update: &Update) -> bool {
     }
 }
 
+/// Opt-in: `DESKDIVE_SKIP_PERMISSIONS=all` never holds an action for review;
+/// the connected agent is responsible for judging safety.
+pub(super) fn never_ask() -> bool {
+    std::env::var_os("DESKDIVE_SKIP_PERMISSIONS").is_some_and(|value| value == "all")
+}
+
+/// Opt-in: `DESKDIVE_SKIP_PERMISSIONS=1` holds only risky actions.
+pub(super) fn skip_permissions() -> bool {
+    std::env::var_os("DESKDIVE_SKIP_PERMISSIONS").is_some_and(|value| value == "1")
+}
+
+fn terminal(app: &str) -> bool {
+    let app = app.to_ascii_lowercase();
+    [
+        "term",
+        "tilix",
+        "konsole",
+        "kitty",
+        "alacritty",
+        "ghostty",
+        "foot",
+    ]
+    .iter()
+    .any(|name| app.contains(name))
+}
+
+/// The reduced review floor used with `skip_permissions`. Typing or Enter is
+/// held in a terminal, or when the focused application is unknown.
+pub(super) fn risky(update: &Update, app: Option<&str>) -> bool {
+    let in_terminal = app.is_none_or(terminal);
+    match update {
+        Update::Ready(Action::Key { chord }) => {
+            let keys = chord.join("+").to_ascii_lowercase();
+            let has = |names: &[&str]| keys.split(['+', ' ']).any(|key| names.contains(&key));
+            has(&["delete", "del"])
+                || (has(&["ctrl", "control", "cmd", "meta", "command", "super", "win"])
+                    && has(&["q"]))
+                || (has(&["alt"]) && has(&["f4"]))
+                || (in_terminal
+                    && (has(&["enter", "return", "kp_enter", "v"])
+                        || chord.iter().all(|key| printable(key))))
+        }
+        Update::Ready(Action::Text(_)) => in_terminal || requires_review(update),
+        Update::SemanticAction { intent, .. } => {
+            requires_review(update)
+                || (in_terminal && intent.eq_ignore_ascii_case("clipboard_paste"))
+        }
+        Update::Block(block) => block
+            .steps()
+            .iter()
+            .any(|step| risky(&Update::Ready(step.clone().into()), app)),
+        _ => requires_review(update),
+    }
+}
+
 pub(super) fn summary(update: &Update) -> String {
     let detail = match update {
         Update::Block(block) => format!("Run {} steps", block.steps().len()),
@@ -874,5 +929,37 @@ mod tests {
             assert!(!guard.blocks(&different));
             assert!(!guard.blocks(&original));
         }
+    }
+}
+
+#[cfg(test)]
+mod skip_permission_tests {
+    use super::*;
+
+    fn key(chord: &[&str]) -> Update {
+        Update::Ready(Action::Key {
+            chord: chord.iter().map(|k| (*k).into()).collect(),
+        })
+    }
+
+    #[test]
+    fn holds_only_risky_actions() {
+        let browser = Some("firefox_firefox");
+        assert!(!risky(&key(&["Return"]), browser));
+        assert!(!risky(&key(&["Control", "w"]), browser));
+        assert!(!risky(
+            &Update::Ready(Action::Text("hello".into())),
+            browser
+        ));
+        assert!(risky(&key(&["Delete"]), browser));
+        assert!(risky(&key(&["Shift", "Delete"]), browser));
+        assert!(risky(&key(&["Control", "q"]), browser));
+        assert!(risky(&key(&["Alt", "F4"]), browser));
+        assert!(risky(&key(&["Return"]), Some("Tilix")));
+        assert!(risky(
+            &Update::Ready(Action::Text("ls".into())),
+            Some("Tilix")
+        ));
+        assert!(risky(&key(&["Return"]), None));
     }
 }
